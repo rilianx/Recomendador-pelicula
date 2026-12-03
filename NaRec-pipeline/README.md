@@ -233,8 +233,17 @@ Ninguno se entrena. Están en `narec/config.py` y se pueden cambiar con `--set`.
 | | `llm_max_tokens` | 1024 | largo máximo de la respuesta |
 | | `explain_top_k` | 5 | recomendaciones explicadas por usuario |
 
-Sin caminos no se llama al LLM. No hay chunking: las reseñas tienen como
-máximo 107 palabras.
+Sin caminos no se llama al LLM. El fragmento de reseña se corta en el último fin de frase
+antes de `explain_review_chars` caracteres.
+
+**Texto de las reseñas.** El scraper original guardaba el extracto que Letterboxd muestra en
+las páginas de listado (unas 80 palabras, terminado en "…more"), no la reseña completa: el
+21,6 % de las reseñas de train quedó truncado. Las corridas anteriores (`pca`, `lightgcn_sbert`,
+etc.) usan ese texto truncado. `recoleccion/scrapper/refetch_full_reviews.py` baja el texto
+completo a `reviews_full/` sin tocar los originales, y `review_chunking: true` codifica las
+reseñas de más de `chunk_tokens` (200) tokens en trozos con solapamiento de `chunk_overlap` (50),
+promediados con normalización L2, para los nodos reseña, el vector inicial del usuario y el
+baseline SBERT. Por defecto `review_chunking` es `false`, como en las corridas anteriores.
 
 ## Salidas de cada corrida
 

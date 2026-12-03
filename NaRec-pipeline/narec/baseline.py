@@ -98,7 +98,7 @@ class SemanticContentModel:
             self.matrix[rows] = encoder.encode(texts)
         reviews = {(i["user"], i["movie"]): i["text"] for i in split["train"] if i["text"]}
         keys = sorted(reviews)
-        vecs = encoder.encode([reviews[k] for k in keys]) if keys else np.zeros((0, TextEncoder.DIM))
+        vecs = encoder.encode([reviews[k] for k in keys], chunked=cfg.review_chunking) if keys else np.zeros((0, TextEncoder.DIM))
         self.review_vec = dict(zip(keys, vecs))
         self.user = None
 

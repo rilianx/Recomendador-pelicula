@@ -32,6 +32,7 @@ Salida: runs/<nombre>/recommendations/<usuario>.json
 from __future__ import annotations
 
 import os
+import re
 import textwrap
 import time
 from collections import defaultdict
@@ -55,6 +56,26 @@ ATTRIBUTE_LABEL = {
 # Parámetros del Graph-RAG que quedan registrados en cada salida.
 PARAM_FIELDS = ("explain_top_k", "explain_max_paths", "explain_max_per_type", "explain_max_per_seen",
                 "explain_review_chars", "llm_backend", "llm_temperature", "llm_max_tokens")
+
+_SENTENCE_END = re.compile(r"[.!?…](?:[\"'”’»)\]]*)(?=\s|$)")
+
+
+def review_snippet(text: str, max_chars: int) -> str:
+    """Fragmento de reseña de a lo más max_chars, cortado en el último fin de frase.
+    Si no hay un fin de frase después de 40 % de max_chars, corta en el último espacio
+    y agrega "…". Quita la marca "…more" de los extractos del scraper antiguo."""
+    text = " ".join(text.split())
+    for mark in ("…more", "...more"):
+        if text.endswith(mark):
+            text = text[: -len(mark)].rstrip() + "…"
+    if len(text) <= max_chars:
+        return text
+    head = text[: max_chars + 1]
+    ends = [m.end() for m in _SENTENCE_END.finditer(head) if m.end() <= max_chars]
+    if ends and ends[-1] >= 0.4 * max_chars:
+        return head[: ends[-1]]
+    cut = head[:max_chars].rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:-–—") + "…"
 
 
 class GraphExplainer:
@@ -154,7 +175,7 @@ class GraphExplainer:
         for p in chosen:
             p["rating"] = self._train_rating(user, p["seen"])
             review = self.reviews.get(review_entity(user, p["seen"]))
-            p["review"] = review["text"][: self.cfg.explain_review_chars] if review else None
+            p["review"] = review_snippet(review["text"], self.cfg.explain_review_chars) if review else None
             p["text"] = self._describe(p)
         return chosen
 

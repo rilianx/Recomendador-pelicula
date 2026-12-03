@@ -56,6 +56,13 @@ class Config:
     text_encoder: str = "sbert"        # "sbert" o "hash" (solo para pruebas sin internet)
     sbert_model: str = "all-MiniLM-L6-v2"
     sbert_batch_size: int = 64
+    # Reseñas largas (nodos reseña, vector inicial del usuario y baseline SBERT): con True, las
+    # de más de chunk_tokens tokens se codifican en trozos de chunk_tokens con chunk_overlap de
+    # solapamiento; el vector es el promedio de los trozos con normalización L2. Con False (por
+    # defecto, como las corridas anteriores) SBERT lee solo los primeros 256 tokens.
+    review_chunking: bool = False
+    chunk_tokens: int = 200
+    chunk_overlap: int = 50
     user_init: str = "sbert_mean"      # "sbert_mean" (promedio de reseñas de train) o "xavier"
     movie_init: str = "sbert"          # "sbert" o "xavier"
 

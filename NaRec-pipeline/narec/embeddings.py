@@ -2,7 +2,8 @@
 embeddings.py — Etapa 3: vectores iniciales de las entidades (e(0)).
 
     película → SBERT(sinopsis [SEP] palabras clave)
-    reseña   → SBERT(texto de la reseña)                 (nodos reseña, solo train)
+    reseña   → SBERT(texto de la reseña)                 (nodos reseña, solo train;
+               con review_chunking, promedio L2 de trozos de ~200 tokens)
     usuario  → promedio de SBERT de sus reseñas de TRAIN (user_init="sbert_mean")
     resto    → aleatorio (Xavier), igual que antes
 
@@ -57,12 +58,20 @@ class TextEncoder:
     def _key(text: str) -> str:
         return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
-    def encode(self, texts: List[str]) -> np.ndarray:
-        keys = [self._key(t) for t in texts]
+    def _chunk_key(self, text: str) -> str:
+        """Clave de caché del vector en trozos: distinta de la del texto entero."""
+        tag = f"chunks:{self.cfg.chunk_tokens}/{self.cfg.chunk_overlap}\x00"
+        return self._key(tag + text)
+
+    def encode(self, texts: List[str], chunked: bool = False) -> np.ndarray:
+        """Vectores L2 de 384. chunked=True: textos largos en trozos (ver review_chunking)."""
+        key = self._chunk_key if chunked else self._key
+        keys = [key(t) for t in texts]
         missing = sorted({k: t for k, t in zip(keys, texts) if k not in self.cache}.items())
         if missing:
-            log(f"    codificando {len(missing):,} textos nuevos ({self.kind})")
-            vecs = self._encode_raw([t for _, t in missing])
+            log(f"    codificando {len(missing):,} textos nuevos ({self.kind}{', en trozos' if chunked else ''})")
+            raw = self._encode_chunked if chunked else self._encode_raw
+            vecs = raw([t for _, t in missing])
             for (k, _), v in zip(missing, vecs):
                 self.cache[k] = v
             self._save()
@@ -79,13 +88,49 @@ class TextEncoder:
                 v = np.random.default_rng(seed).normal(size=self.DIM)
                 out[i] = v / np.linalg.norm(v)
             return out
-        if self.model is None:
-            from sentence_transformers import SentenceTransformer
-            self.model = SentenceTransformer(self.cfg.sbert_model)
-        return self.model.encode(
+        return self._load_model().encode(
             texts, batch_size=self.cfg.sbert_batch_size, show_progress_bar=True,
             convert_to_numpy=True, normalize_embeddings=True,
         ).astype(np.float32)
+
+    def _load_model(self):
+        if self.model is None:
+            from sentence_transformers import SentenceTransformer
+            self.model = SentenceTransformer(self.cfg.sbert_model)
+        return self.model
+
+    def _chunks(self, text: str) -> List[str]:
+        """Trozos de chunk_tokens tokens con chunk_overlap de solapamiento, cortados sobre el
+        texto original (offsets del tokenizador). Un texto corto queda como un solo trozo."""
+        tok = self._load_model().tokenizer
+        offsets = tok(text, add_special_tokens=False, return_offsets_mapping=True,
+                      verbose=False)["offset_mapping"]
+        size, step = self.cfg.chunk_tokens, self.cfg.chunk_tokens - self.cfg.chunk_overlap
+        if len(offsets) <= size:
+            return [text]
+        pieces = []
+        for start in range(0, len(offsets), step):
+            end = min(start + size, len(offsets))
+            pieces.append(text[offsets[start][0]: offsets[end - 1][1]])
+            if end == len(offsets):
+                break
+        return pieces
+
+    def _encode_chunked(self, texts: List[str]) -> np.ndarray:
+        if self.kind == "hash":
+            return self._encode_raw([f"chunks\x00{t}" for t in texts])
+        pieces, owner = [], []
+        for i, t in enumerate(texts):
+            for p in self._chunks(t):
+                pieces.append(p)
+                owner.append(i)
+        log(f"    {len(texts):,} textos → {len(pieces):,} trozos")
+        vecs = self._encode_raw(pieces)
+        owner = np.asarray(owner)
+        sums = np.zeros((len(texts), vecs.shape[1]), dtype=np.float64)
+        np.add.at(sums, owner, vecs)
+        sums /= np.bincount(owner, minlength=len(texts))[:, None]
+        return (sums / np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-12)).astype(np.float32)
 
     def _save(self) -> None:
         os.makedirs(os.path.dirname(self.cache_path) or ".", exist_ok=True)
@@ -159,7 +204,7 @@ def run(cfg: Config) -> None:
     if reviews:
         r_names = sorted(reviews)
         rows += [index[n] for n in r_names]
-        vecs.append(encoder.encode([reviews[n]["text"] for n in r_names]))
+        vecs.append(encoder.encode([reviews[n]["text"] for n in r_names], chunked=cfg.review_chunking))
         log(f"  Nodos reseña: {len(r_names):,}")
 
     # Usuarios: promedio de sus reseñas (train, o todas si se pide reproducir lo anterior)
@@ -170,13 +215,13 @@ def run(cfg: Config) -> None:
                 texts_by_user.setdefault(inter["user"], []).append(inter["text"])
         # Una sola llamada al codificador para todos los textos: así el caché
         # se escribe una vez y no una por usuario.
-        encoder.encode(sorted({t for ts in texts_by_user.values() for t in ts}))
+        encoder.encode(sorted({t for ts in texts_by_user.values() for t in ts}), chunked=cfg.review_chunking)
         u_rows, u_vecs = [], []
         for user, texts in sorted(texts_by_user.items()):
             key = f"user::{user}"
             if key not in index:
                 continue
-            mean = encoder.encode(texts).mean(axis=0)
+            mean = encoder.encode(texts, chunked=cfg.review_chunking).mean(axis=0)
             norm = np.linalg.norm(mean)
             if norm > 0:
                 u_rows.append(index[key])
@@ -203,6 +248,7 @@ def run(cfg: Config) -> None:
                "projection": "pca",
                "pca_explained_variance": variance,
                "user_init": cfg.user_init,
+               "review_chunking": cfg.review_chunking,
                "movie_init": cfg.movie_init},
               os.path.join(out_dir, "stats.json"))
     log(f"  Matriz inicial {init.shape} · {len(rows):,} filas semánticas")
