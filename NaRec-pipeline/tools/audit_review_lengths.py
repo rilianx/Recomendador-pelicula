@@ -14,7 +14,8 @@ Informa:
   - cuántas reseñas quedan a 10 % o menos del máximo (palabras >= 0,9 * máximo);
   - cuántas terminan sin puntuación final y cuántas terminan en "…" o "...";
   - cuántas tienen rating pero texto vacío (posibles spoilers ocultos u otro caso);
-  - un CSV con las candidatas a truncadas: cerca del máximo o terminadas en "…".
+  - cuántas terminan en "…more", la marca del extracto truncado en los datos de NaRec;
+  - un CSV con las candidatas a truncadas: cerca del máximo, terminadas en "…" o en "…more".
 """
 
 import argparse
@@ -26,6 +27,9 @@ from collections import Counter
 
 END_PUNCT = tuple(".!?…\"'”’»)]*:;")  # cierres razonables de una reseña completa
 ELLIPSIS = ("…", "...")
+# Playwright guardó el DOM ya procesado por el JavaScript de Letterboxd, que agrega el enlace
+# "more" al final del extracto: el texto guardado de una reseña truncada termina en "…more".
+MORE_MARK = ("…more", "...more")
 
 
 def load_reviews(reviews_dir):
@@ -102,6 +106,7 @@ def main():
 
     thr_w = (1 - args.near) * max_w
     near_max = [r for r in with_text if r["words"] >= thr_w]
+    ends_more = [r for r in with_text if r["text"].endswith(MORE_MARK)]
     ends_ellipsis = [r for r in with_text if r["text"].endswith(ELLIPSIS)]
     no_final_punct = [r for r in with_text if not r["text"].endswith(END_PUNCT)]
     rated_empty = [r for r in rows if r["rating"] is not None and not r["text"]]
@@ -109,19 +114,20 @@ def main():
 
     n = len(with_text)
     print(f"\nA ≤{args.near:.0%} del máximo (≥ {thr_w:.0f} palabras): {len(near_max):,} ({100 * len(near_max) / n:.2f} %)")
+    print(f"Terminan en '…more' (extracto con el enlace 'more'): {len(ends_more):,} ({100 * len(ends_more) / n:.2f} %)")
     print(f"Terminan en '…' o '...': {len(ends_ellipsis):,} ({100 * len(ends_ellipsis) / n:.2f} %)")
     print(f"Terminan sin puntuación final: {len(no_final_punct):,} ({100 * len(no_final_punct) / n:.2f} %)")
     print(f"  de ellas, cerca del máximo: {sum(1 for r in no_final_punct if r['words'] >= thr_w):,}")
     print(f"Con rating y texto vacío: {len(rated_empty):,} de {len(rated):,} con rating")
 
-    candidates = {(r["user"], r["slug"]): r for r in near_max + ends_ellipsis}
+    candidates = {(r["user"], r["slug"]): r for r in near_max + ends_ellipsis + ends_more}
     os.makedirs(os.path.dirname(args.out_csv) or ".", exist_ok=True)
     with open(args.out_csv, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["user", "slug", "words", "chars", "near_max", "ends_ellipsis", "last_80"])
+        w.writerow(["user", "slug", "words", "chars", "near_max", "ends_ellipsis", "ends_more", "last_80"])
         for r in sorted(candidates.values(), key=lambda r: (r["user"], r["slug"])):
             w.writerow([r["user"], r["slug"], r["words"], r["chars"], int(r["words"] >= thr_w),
-                        int(r["text"].endswith(ELLIPSIS)), r["text"][-80:].replace("\n", " ")])
+                        int(r["text"].endswith(ELLIPSIS)), int(r["text"].endswith(MORE_MARK)), r["text"][-80:].replace("\n", " ")])
     print(f"\nCandidatas a truncadas: {len(candidates):,} pares (usuario, película) → {args.out_csv}")
 
 
