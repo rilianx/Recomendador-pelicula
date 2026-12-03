@@ -1,5 +1,6 @@
 from playwright.sync_api import sync_playwright
 from bs4 import BeautifulSoup
+import re
 import time
 import random
 from typing import List, Dict, Optional
@@ -189,7 +190,7 @@ class LetterboxdScraper:
           h2.primaryname a     → título sin año
           span.releasedate a   → año
           span.inline-rating   → estrellas Unicode
-          .js-review-body p    → texto del review
+          .js-review-body p    → texto del review (.collapsed-text o "…more" = truncado)
           time[datetime]       → fecha ISO
         """
         try:
@@ -223,13 +224,36 @@ class LetterboxdScraper:
             # Rating
             review_data['rating'] = self._parse_stars(article)
 
-            # Texto
+            # Texto. En el listado, Letterboxd muestra solo un extracto de las reseñas largas:
+            # el <p> va dentro de div.collapsed-text y, ya ejecutado el JavaScript, termina en
+            # "…more" (ver SELECTORES_TRUNCAMIENTO.md). Se marca truncated y se guardan el
+            # permalink y la URL del texto completo para bajarlo después (refetch_full_reviews.py).
             body = article.select_one('.js-review-body')
             if body:
-                paragraphs = [p.get_text(strip=True) for p in body.find_all('p') if p.get_text(strip=True)]
-                review_data['review_text'] = '\n'.join(paragraphs) if paragraphs else body.get_text(separator=' ', strip=True)
+                # get_text() sin strip por <p>: con strip=True se pegaban las palabras
+                # alrededor de cursivas y enlaces ("craft ofChinese Roulette").
+                paragraphs = [' '.join(p.get_text().split()) for p in body.find_all('p')]
+                paragraphs = [p for p in paragraphs if p]
+                text = '\n'.join(paragraphs) if paragraphs else ' '.join(body.get_text().split())
+                truncated = body.select_one('.collapsed-text') is not None
+                for mark in ('…more', '...more'):
+                    if text.endswith(mark):
+                        text, truncated = text[:-len(mark)].rstrip(), True
+                review_data['review_text'] = text
+                review_data['truncated'] = truncated
+                review_data['full_text_url'] = (self.base_url + body['data-full-text-url']
+                                                if body.get('data-full-text-url') else None)
             else:
                 review_data['review_text'] = None
+                review_data['truncated'] = False
+                review_data['full_text_url'] = None
+
+            # Permalink de la reseña: /{usuario}/film/{slug}/ o /{usuario}/film/{slug}/N/ si el
+            # usuario reseñó la película más de una vez ([data-target-link] es la película).
+            permalink = next((a['href'] for a in article.select('a[href*="/film/"]')
+                              if re.fullmatch(r'/[^/]+/film/[^/]+/(\d+/)?', a['href'])
+                              and not a['href'].startswith('/film/')), None)
+            review_data['review_url'] = self.base_url + permalink if permalink else None
 
             # Fecha
             time_tag = article.select_one('time')
