@@ -19,8 +19,8 @@ Las descargas usan lbx_http.fetch del scraper de reseñas de ~/gpt_bots/letterbo
 Ejemplos (desde NaRec-pipeline/):
   # piloto: 300 reseñas al azar de las que usa el pipeline
   python ../recoleccion/scrapper/refetch_full_reviews.py --sample 300 --out data/pilot_fulltext
-  # descarga completa en segundo plano y luego armar reviews_full/
-  nohup python ../recoleccion/scrapper/refetch_full_reviews.py --out data/refetch > logs/refetch.log 2>&1 &
+  # descarga de las truncadas de train en segundo plano y luego armar reviews_full/
+  nohup python ../recoleccion/scrapper/refetch_full_reviews.py --scope train --out data/refetch > logs/refetch.log 2>&1 &
   python ../recoleccion/scrapper/refetch_full_reviews.py --out data/refetch --build
 """
 
@@ -56,8 +56,14 @@ def body_text(body):
     return "\n".join(paras) if paras else " ".join(body.get_text().split())
 
 
-def load_targets(reviews_dir, scope):
-    """[(user, index en reviews[], slug, texto guardado)] de las reseñas truncadas."""
+def load_targets(reviews_dir, scope, split_file=None):
+    """[(user, index en reviews[], slug, texto guardado)] de las reseñas truncadas.
+    scope="train": las de "pipeline" cuyo par (usuario, película) está en el train de split_file."""
+    in_train = None
+    if scope == "train":
+        with open(split_file, encoding="utf-8") as f:
+            in_train = {(i["user"], i["movie"]) for i in json.load(f)["train"]}
+        scope = "pipeline"
     targets = []
     for fname in sorted(f for f in os.listdir(reviews_dir) if f.endswith(".json")):
         with open(os.path.join(reviews_dir, fname), encoding="utf-8") as f:
@@ -77,6 +83,8 @@ def load_targets(reviews_dir, scope):
                 targets.append((user, i, slug, text))
         if scope == "pipeline":
             targets += [(user, i, slug, t) for slug, (i, t) in chosen.items() if t.endswith(MORE_MARK)]
+    if in_train is not None:
+        targets = [t for t in targets if (t[0], t[2]) in in_train]
     return targets
 
 
@@ -148,8 +156,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--reviews-dir", default="data/letterboxd_scraped/reviews")
     ap.add_argument("--out", required=True, help="carpeta de salida (progress.jsonl y reviews_full/)")
-    ap.add_argument("--scope", choices=["pipeline", "all"], default="pipeline",
-                    help="pipeline: solo la reseña que usa narec/data.py por par; all: todas las truncadas")
+    ap.add_argument("--scope", choices=["train", "pipeline", "all"], default="pipeline",
+                    help="train: solo las de interacciones de train (las únicas cuyo texto usa el modelo); "
+                         "pipeline: la reseña que usa narec/data.py por par; all: todas las truncadas")
+    ap.add_argument("--split-file", default="data/pilot_runs/pca/data/split.json",
+                    help="split.json de la etapa data (para --scope train)")
     ap.add_argument("--sample", type=int, default=0, help="tomar solo N reseñas al azar (piloto)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--min-delay", type=float, default=3.0)
@@ -173,7 +184,7 @@ def main():
     def sleep():
         time.sleep(max(random.uniform(args.min_delay, args.max_delay), lbx_http._delay))
 
-    targets = load_targets(args.reviews_dir, args.scope)
+    targets = load_targets(args.reviews_dir, args.scope, args.split_file)
     print(f"{len(targets):,} reseñas truncadas (scope={args.scope})", flush=True)
     if args.sample:
         targets = random.Random(args.seed).sample(targets, min(args.sample, len(targets)))
