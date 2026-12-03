@@ -216,6 +216,29 @@ Queda en `runs/pca/recommendations/kurstboy.json`, con los caminos del grafo,
 el texto generado, el modelo de LLM que realmente se usó y los parámetros del
 Graph-RAG con que se generó (campo `parameters`).
 
+**6. Texto completo de las reseñas** (corrige el truncamiento; ver la nota al final de
+"Parámetros del Graph-RAG").
+
+```bash
+# 1. Bajar el texto completo de las reseñas truncadas de train (~24 h, reanudable).
+#    Necesita split.json de la etapa data de pca (o de --split-file).
+screen -dmS refetch bash -c 'python -u ../recoleccion/scrapper/refetch_full_reviews.py \
+    --scope train --split-file runs/pca/data/split.json --out data/refetch >> logs/refetch.log 2>&1'
+tail -f logs/refetch.log        # avance; screen -r refetch para entrar, Ctrl-a d para salir
+
+# 2. Armar data/letterboxd_scraped/reviews_full/ (copia; los originales no se tocan)
+python ../recoleccion/scrapper/refetch_full_reviews.py --out data/refetch --build
+
+# 3. Tres semillas de cada modelo, en tmux
+tmux new -s fulltext
+python run_pipeline.py --config configs/pca_fulltext.json --stages all --seeds 42 7 13
+python run_pipeline.py --config configs/lightgcn_sbert_fulltext.json --stages data,graph,embed,train --seeds 42 7 13
+python compare_runs.py pca pca_fulltext lightgcn_sbert lightgcn_sbert_fulltext
+```
+
+La etapa `data` de las corridas `*_fulltext` debe dar las mismas 180.177 interacciones
+(train/valid/test 131.751 / 16.431 / 16.554): solo cambia el texto de train.
+
 ### Parámetros del Graph-RAG
 
 Ninguno se entrena. Están en `narec/config.py` y se pueden cambiar con `--set`.

@@ -17,6 +17,7 @@ __pycache__/
 NaRec-pipeline/data/
 NaRec-pipeline/runs/
 NaRec-pipeline/cache/
+NaRec-pipeline/logs/
 recoleccion/scrapper/data/
 recoleccion/MovieScrapper/data/
 *.npz

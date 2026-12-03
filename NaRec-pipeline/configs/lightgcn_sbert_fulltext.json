@@ -1,0 +1,12 @@
+{
+  "_descripcion": "LightGCN + SBERT con el texto completo de las reseñas: igual que lightgcn_sbert.json, pero con reviews_full y review_chunking (trozos de 200 tokens, solapamiento 50, promedio L2). La corrida lightgcn_sbert queda como la versión con texto truncado.",
+  "run_name": "lightgcn_sbert_fulltext",
+  "reviews_dir": "data/letterboxd_scraped/reviews_full",
+  "review_chunking": true,
+  "model": "lightgcn",
+  "use_review_nodes": false,
+  "use_similar_genre": false,
+  "lr": 0.001,
+  "l2_reg": 0.0001,
+  "epochs": 200
+}

@@ -1,0 +1,7 @@
+{
+  "_descripcion": "Modelo propuesto con el texto completo de las reseñas: igual que pca.json (mismos datos, partición, catálogo, evaluador e hiperparámetros), pero las reseñas truncadas de train se reemplazan por su texto completo (reviews_full, bajado con recoleccion/scrapper/refetch_full_reviews.py) y las reseñas largas se codifican en trozos de 200 tokens con solapamiento de 50, promediados con L2. La corrida pca queda como la versión con texto truncado.",
+  "run_name": "pca_fulltext",
+  "reviews_dir": "data/letterboxd_scraped/reviews_full",
+  "review_chunking": true,
+  "epochs": 200
+}

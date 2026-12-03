@@ -10,7 +10,7 @@ Este script:
     guardado (el usuario reseñó la película más de una vez), prueba /{slug}/1/, /{slug}/2/, ...;
   - espera entre 3 y 5 s entre peticiones (más si Letterboxd responde 403/429);
   - anota cada resultado en <out>/progress.jsonl, así que se puede cortar y reanudar;
-  - con --build escribe <out>/reviews_full/{usuario}.json: copia de los originales con el texto
+  - con --build escribe --dest/{usuario}.json (por defecto data/letterboxd_scraped/reviews_full): copia de los originales con el texto
     completo en review_text y el extracto original en review_text_preview. Nunca toca los originales.
 
 Las descargas usan lbx_http.fetch del scraper de reseñas de ~/gpt_bots/letterboxd/reviews_scraper
@@ -22,6 +22,7 @@ Ejemplos (desde NaRec-pipeline/):
   # descarga de las truncadas de train en segundo plano y luego armar reviews_full/
   nohup python ../recoleccion/scrapper/refetch_full_reviews.py --scope train --out data/refetch > logs/refetch.log 2>&1 &
   python ../recoleccion/scrapper/refetch_full_reviews.py --out data/refetch --build
+  # (--build se puede repetir: rehace reviews_full/ con todo lo bajado hasta ese momento)
 """
 
 import argparse
@@ -127,8 +128,7 @@ def fetch_full(fetch, sleep, user, slug, preview):
     return "no_match", urls[-1], None, requests_made
 
 
-def build(reviews_dir, out_dir, progress):
-    dest = os.path.join(out_dir, "reviews_full")
+def build(reviews_dir, dest, progress):
     os.makedirs(dest, exist_ok=True)
     by_user = {}
     for (user, idx), rec in progress.items():
@@ -155,7 +155,7 @@ def build(reviews_dir, out_dir, progress):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--reviews-dir", default="data/letterboxd_scraped/reviews")
-    ap.add_argument("--out", required=True, help="carpeta de salida (progress.jsonl y reviews_full/)")
+    ap.add_argument("--out", required=True, help="carpeta del registro de progreso (progress.jsonl)")
     ap.add_argument("--scope", choices=["train", "pipeline", "all"], default="pipeline",
                     help="train: solo las de interacciones de train (las únicas cuyo texto usa el modelo); "
                          "pipeline: la reseña que usa narec/data.py por par; all: todas las truncadas")
@@ -167,7 +167,9 @@ def main():
     ap.add_argument("--max-delay", type=float, default=5.0)
     ap.add_argument("--lbx-dir", default=os.environ.get(
         "LBX_DIR", os.path.expanduser("~/gpt_bots/letterboxd/reviews_scraper")))
-    ap.add_argument("--build", action="store_true", help="solo armar <out>/reviews_full/ con lo ya bajado")
+    ap.add_argument("--build", action="store_true", help="solo armar --dest con lo ya bajado")
+    ap.add_argument("--dest", default="data/letterboxd_scraped/reviews_full",
+                    help="carpeta de los JSON con texto completo (la que usan las configs *_fulltext)")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -175,7 +177,9 @@ def main():
     progress = read_progress(progress_path)
 
     if args.build:
-        build(args.reviews_dir, args.out, progress)
+        if os.path.abspath(args.dest) == os.path.abspath(args.reviews_dir):
+            sys.exit("--dest no puede ser la carpeta de los originales")
+        build(args.reviews_dir, args.dest, progress)
         return
 
     sys.path.insert(0, args.lbx_dir)
