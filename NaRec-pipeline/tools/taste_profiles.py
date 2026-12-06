@@ -161,6 +161,107 @@ def dump_inputs(args):
     print(f"{len(samples)} entradas en {args.inputs}")
 
 
+def cold_dump(args):
+    """Arranque en frío: cada usuario queda con solo --cold-n interacciones de train (con reseña de ≥15
+    palabras), sorteadas con --seed. Escribe las entradas para los subagentes y picks.json con lo sorteado,
+    para que CF, SBERT y el perfil vean exactamente las mismas interacciones."""
+    split = json.load(open(args.split_file, encoding="utf-8"))
+    by_user = defaultdict(list)
+    for i in split["train"]:
+        if len((i.get("text") or "").split()) >= 15:
+            by_user[i["user"]].append(i)
+    os.makedirs(args.inputs, exist_ok=True)
+    picks = {}
+    for u, items in sorted(by_user.items()):
+        pick = random.Random(f"cold{args.seed}:{u}").sample(items, min(args.cold_n, len(items)))
+        picks[u] = [{"movie": i["movie"], "rating": i["rating"]} for i in pick]
+        reviews = "\n\n".join(f"[{i['rating']}/5] {' '.join(i['text'].split()[:args.max_words])}" for i in pick)
+        with open(os.path.join(args.inputs, f"{u}.txt"), "w", encoding="utf-8") as f:
+            f.write(f"User id: {u}\n\n" + PROMPT.format(reviews=reviews) + "\n\n" + SCHEMA_HINT + "\n")
+    json.dump(picks, open(os.path.join(args.inputs, "picks.json"), "w"), indent=1)
+    print(f"{len(picks)} usuarios · {args.cold_n} interacciones cada uno → {args.inputs}")
+
+
+def cold_analyze(args):
+    """UserKNN para usuarios en arranque en frío: el vecindario se elige con lo que se sabe del usuario
+    (sus --cold-n interacciones); los vecinos conservan todo su train. NDCG@10 sobre los likes de test,
+    excluyendo lo visto en train y valid (igual para todos los métodos). Δ por usuario contra CF, con bootstrap."""
+    import numpy as np
+    sys.path.insert(0, ".")
+    from narec.config import Config
+    from narec.embeddings import TextEncoder
+    split = json.load(open(args.split_file, encoding="utf-8"))
+    picks = json.load(open(os.path.join(args.inputs, "picks.json")))
+    users = sorted(picks); U = {u: k for k, u in enumerate(users)}
+    movies = sorted({i["movie"] for p in split for i in split[p]}); M = {m: k for k, m in enumerate(movies)}
+    liked, seen, texts = {p: defaultdict(set) for p in split}, defaultdict(set), {}
+    for p in split:
+        for i in split[p]:
+            if i["rating"] >= 4.0:
+                liked[p][i["user"]].add(i["movie"])
+            if p == "train":
+                seen[i["user"]].add(i["movie"])
+                texts[(i["user"], i["movie"])] = i.get("text") or ""
+    unit = lambda X: X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)
+    center = lambda X: unit(X - X.mean(0))
+    L = np.zeros((len(users), len(movies)), np.float32)
+    for u, s in liked["train"].items():
+        for m in s:
+            L[U[u], M[m]] = 1
+    Lc = np.zeros_like(L)  # likes conocidos del usuario en frío
+    for u, ps in picks.items():
+        for p in ps:
+            if p["rating"] >= 4.0:
+                Lc[U[u], M[p["movie"]]] = 1
+    enc = TextEncoder(Config())
+    full = TextEncoder(Config()); full.cfg.review_chunking = True
+    T_full = center(unit(np.stack([full.encode([texts[(u, m)] for m in seen[u] if texts.get((u, m))], chunked=True).mean(0) for u in users])))
+    T_cold = center(unit(np.stack([full.encode([texts[(u, p["movie"])] for p in picks[u]], chunked=True).mean(0) for u in users])))
+    prof = [json.load(open(os.path.join(args.out, f"{u}.json"), encoding="utf-8")) for u in users]
+    P = center(enc.encode([f"{p['summary']} Values: {'; '.join(p['values'])}. Dislikes: {'; '.join(p['dislikes'])}." for p in prof]))
+    A = center(np.array([[p["aspects"][a] for a in ASPECTS] for p in prof], float))
+    z = lambda S: (S - S.mean()) / S.std()
+    rng = np.random.default_rng(0)
+    sims = {
+        "azar": rng.random((len(users),) * 2),
+        "CF (sus n likes)": unit(Lc) @ unit(L).T,
+        "SBERT promedio (n reseñas)": T_cold @ T_full.T,
+    }
+    # el perfil del usuario en frío se compara con el de los vecinos: usamos los perfiles completos
+    # (data/taste_profiles/random) para los vecinos, si existen; si no, el mismo de frío
+    ref = args.ref_profiles
+    rprof = [json.load(open(os.path.join(ref, f"{u}.json"), encoding="utf-8")) for u in users]
+    RP = center(enc.encode([f"{p['summary']} Values: {'; '.join(p['values'])}. Dislikes: {'; '.join(p['dislikes'])}." for p in rprof]))
+    RA = center(np.array([[p["aspects"][a] for a in ASPECTS] for p in rprof], float))
+    sims["perfil LLM, texto"] = P @ RP.T
+    sims["perfil LLM, aspectos"] = A @ RA.T
+    sims["CF + perfil (aspectos)"] = z(sims["CF (sus n likes)"]) + z(sims["perfil LLM, aspectos"])
+    sims["CF + SBERT promedio"] = z(sims["CF (sus n likes)"]) + z(sims["SBERT promedio (n reseñas)"])
+
+    def per_user(S, knn=20):
+        out = []
+        for u in users:
+            a = U[u]; s = S[a].copy(); s[a] = -np.inf
+            nb = np.argsort(-s)[:knn]
+            sc = (np.maximum(s[nb], 0) + 1e-6) @ L[nb]
+            for m in seen[u] | liked["valid"][u]:
+                sc[M[m]] = -np.inf
+            rel = liked["test"][u]
+            if not rel:
+                out.append(np.nan); continue
+            top = np.argsort(-sc)[:10]
+            dcg = sum(1 / np.log2(j + 2) for j, t in enumerate(top) if movies[t] in rel)
+            out.append(dcg / sum(1 / np.log2(j + 2) for j in range(min(10, len(rel)))))
+        return np.array(out)
+    base = per_user(sims["CF (sus n likes)"])
+    print(f"arranque en frío · n = {len(next(iter(picks.values())))} interacciones por usuario · UserKNN k=20 · NDCG@10 test")
+    for name, S in sims.items():
+        x = per_user(S); d = (x - base)[~np.isnan(x - base)]
+        bs = [rng.choice(d, len(d)).mean() for _ in range(5000)]
+        extra = "" if name.startswith("CF (") else f" · Δ vs CF {d.mean():+.4f} IC95 [{np.percentile(bs, 2.5):+.4f}, {np.percentile(bs, 97.5):+.4f}] · gana {int((d > 0).sum())} / pierde {int((d < 0).sum())}"
+        print(f"  {name:28s} {np.nanmean(x):.4f}{extra}")
+
+
 def validate(args):
     """Valida los JSON de --out contra TasteProfile (los que escriben los subagentes)."""
     ok, bad = 0, []
@@ -311,11 +412,20 @@ def main():
     ap.add_argument("--inputs", default="data/taste_profiles_inputs")
     ap.add_argument("--validate", action="store_true", help="validar los JSON de --out")
     ap.add_argument("--check-match", action="store_true", help="¿cada perfil corresponde a las reseñas de su usuario?")
+    ap.add_argument("--cold-dump", action="store_true", help="entradas de arranque en frío (--cold-n reseñas)")
+    ap.add_argument("--cold-analyze", action="store_true", help="UserKNN en arranque en frío")
+    ap.add_argument("--cold-n", type=int, default=10)
+    ap.add_argument("--ref-profiles", default="data/taste_profiles/random",
+                    help="perfiles completos de los vecinos (para --cold-analyze)")
     args = ap.parse_args()
     if args.dump_inputs:
         dump_inputs(args)
     elif args.validate:
         validate(args)
+    elif args.cold_dump:
+        cold_dump(args)
+    elif args.cold_analyze:
+        cold_analyze(args)
     elif args.check_match:
         check_match(args)
     elif args.analyze:
