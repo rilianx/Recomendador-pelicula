@@ -5,18 +5,23 @@ Selectores verificados contra el HTML real (dic. 2026):
   - corazón:   /{usuario}/likes/films/page/N/  ->  ul.poster-list li.posteritem [data-item-slug]
                (72 por página; se sigue mientras exista a.next en .pagination)
 
+  - listas:    /{usuario}/lists/page/N/  ->  h2 a[href*="/list/"] (título); contenido con el mismo
+               selector de la grilla en /{usuario}/list/{slug}/page/N/  (modo --lists)
+
 Escribe <out>/{usuario}.json = {"username", "favorites": [slug...], "liked": [slug...],
 "liked_complete": bool, "fetched_at"}. Usuarios ya bajados se saltan (reanudable).
 No toca los datos originales. Usa lbx_http.fetch (curl_cffi + bs4), como refetch_full_reviews.py.
 
 Ejemplo (desde NaRec-pipeline/):
   nohup ~/myenv/bin/python ../recoleccion/scrapper/fetch_favorites.py --out data/favorites > logs/favorites.log 2>&1 &
+  ~/myenv/bin/python ../recoleccion/scrapper/fetch_favorites.py --lists --out data/favorite_lists > logs/favorite_lists.log 2>&1
 """
 
 import argparse
 import json
 import os
 import random
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -38,11 +43,63 @@ def liked_page(html):
     return slugs, has_next
 
 
+FAV_LIST_RE = re.compile(
+    r"favou?rite|\bfavs?\b|all[\s-]?time|\bgoat\b|comfort|\bmy top\b|that made me|\bfaves?\b",
+    re.I)
+
+
+def list_index(html):
+    """[(href, título)] de una página /{usuario}/lists/page/N/, y si hay página siguiente."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, "html.parser")
+    out = [(a["href"], a.get_text(" ", strip=True)) for a in soup.select('h2 a[href*="/list/"]')]
+    return out, soup.select_one(".pagination a.next") is not None
+
+
+def paged_slugs(lbx_http, sleep, base, max_pages):
+    """Slugs de una grilla paginada (likes/films o una lista): (slugs, completa)."""
+    slugs, page = [], 1
+    while page <= max_pages:
+        h = lbx_http.fetch(f"{base}page/{page}/")
+        sleep()
+        if h is None:
+            return slugs, False
+        s, has_next = liked_page(h)
+        slugs.extend(s)
+        if not has_next:
+            return slugs, True
+        page += 1
+    return slugs, False
+
+
+def fetch_lists(lbx_http, sleep, u, max_pages):
+    index, page = [], 1
+    while page <= max_pages:
+        h = lbx_http.fetch(f"/{u}/lists/page/{page}/")
+        sleep()
+        if h is None:
+            break
+        items, has_next = list_index(h)
+        index.extend(items)
+        if not has_next:
+            break
+        page += 1
+    fav = []
+    for href, title in index:
+        if FAV_LIST_RE.search(title):
+            slugs, complete = paged_slugs(lbx_http, sleep, href, max_pages)
+            fav.append({"href": href, "title": title, "films": slugs, "complete": complete})
+    return {"username": u, "all_lists": [{"href": h, "title": t} for h, t in index], "favorite_lists": fav}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--reviews-dir", default="data/letterboxd_scraped/reviews")
     ap.add_argument("--out", required=True)
     ap.add_argument("--users", nargs="*", help="solo estos usuarios")
+    ap.add_argument("--lists", action="store_true",
+                    help="en vez de favoritas/corazón: títulos de todas las listas y contenido de las que "
+                         "suenan a favoritas (FAV_LIST_RE); escribe <out>/{usuario}.json")
     ap.add_argument("--no-likes", action="store_true", help="solo favoritas")
     ap.add_argument("--max-pages", type=int, default=200)
     ap.add_argument("--min-delay", type=float, default=3.0)
@@ -63,6 +120,15 @@ def main():
     for k, u in enumerate(users, 1):
         path = os.path.join(args.out, f"{u}.json")
         if os.path.exists(path):
+            continue
+        if args.lists:
+            rec = fetch_lists(lbx_http, sleep, u, args.max_pages)
+            rec["fetched_at"] = datetime.now(timezone.utc).isoformat()
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(rec, f, ensure_ascii=False, indent=1)
+            os.replace(path + ".tmp", path)
+            print(f"[{k}/{len(users)}] {u}: {len(rec['all_lists'])} listas, favoritas: "
+                  + "; ".join(f"{x['title']} ({len(x['films'])})" for x in rec["favorite_lists"]), flush=True)
             continue
         html = lbx_http.fetch(f"/{u}/")
         sleep()
