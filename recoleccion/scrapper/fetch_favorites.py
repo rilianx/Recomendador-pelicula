@@ -73,7 +73,7 @@ def paged_slugs(lbx_http, sleep, base, max_pages):
 
 
 def fetch_lists(lbx_http, sleep, u, max_pages):
-    index, page = [], 1
+    index, page, index_complete = [], 1, False
     while page <= max_pages:
         h = lbx_http.fetch(f"/{u}/lists/page/{page}/")
         sleep()
@@ -82,6 +82,7 @@ def fetch_lists(lbx_http, sleep, u, max_pages):
         items, has_next = list_index(h)
         index.extend(items)
         if not has_next:
+            index_complete = True
             break
         page += 1
     fav = []
@@ -89,7 +90,7 @@ def fetch_lists(lbx_http, sleep, u, max_pages):
         if FAV_LIST_RE.search(title):
             slugs, complete = paged_slugs(lbx_http, sleep, href, max_pages)
             fav.append({"href": href, "title": title, "films": slugs, "complete": complete})
-    return {"username": u, "all_lists": [{"href": h, "title": t} for h, t in index], "favorite_lists": fav}
+    return {"username": u, "index_complete": index_complete, "all_lists": [{"href": h, "title": t} for h, t in index], "favorite_lists": fav}
 
 
 def main():
@@ -100,6 +101,9 @@ def main():
     ap.add_argument("--lists", action="store_true",
                     help="en vez de favoritas/corazón: títulos de todas las listas y contenido de las que "
                          "suenan a favoritas (FAV_LIST_RE); escribe <out>/{usuario}.json")
+    ap.add_argument("--redo-incomplete", action="store_true",
+                    help="volver a bajar usuarios cuyo archivo quedó con liked_complete=false o lista incompleta "
+                         "(típicamente por errores 503 de Letterboxd)")
     ap.add_argument("--no-likes", action="store_true", help="solo favoritas")
     ap.add_argument("--max-pages", type=int, default=200)
     ap.add_argument("--min-delay", type=float, default=3.0)
@@ -120,14 +124,22 @@ def main():
     for k, u in enumerate(users, 1):
         path = os.path.join(args.out, f"{u}.json")
         if os.path.exists(path):
-            continue
+            if not args.redo_incomplete:
+                continue
+            with open(path, encoding="utf-8") as f:
+                old = json.load(f)
+            done = (old.get("index_complete") and all(x["complete"] for x in old["favorite_lists"]) if args.lists
+                    else old.get("liked_complete") or args.no_likes)
+            if done:
+                continue
         if args.lists:
             rec = fetch_lists(lbx_http, sleep, u, args.max_pages)
             rec["fetched_at"] = datetime.now(timezone.utc).isoformat()
             with open(path + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(rec, f, ensure_ascii=False, indent=1)
             os.replace(path + ".tmp", path)
-            print(f"[{k}/{len(users)}] {u}: {len(rec['all_lists'])} listas, favoritas: "
+            print(f"[{k}/{len(users)}] {u}: {len(rec['all_lists'])} listas"
+                  f"{'' if rec['index_complete'] else ' (índice incompleto)'}, favoritas: "
                   + "; ".join(f"{x['title']} ({len(x['films'])})" for x in rec["favorite_lists"]), flush=True)
             continue
         html = lbx_http.fetch(f"/{u}/")
